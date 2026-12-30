@@ -5,13 +5,15 @@ namespace App\Http\Controllers;
 use App\Models\Exam;
 use App\Models\ExamMark;
 use App\Models\Grade;
-use App\Models\School;
 use App\Models\SchoolClass;
 use App\Models\Stream;
 use App\Models\Student;
 use App\Models\Subject;
 use Illuminate\Http\Request;
+use Illuminate\Validation\Rule;
 use Illuminate\Support\Facades\Auth;
+use App\Models\ClassTeacherAssignment;
+use Illuminate\Support\Facades\DB;
 
 class StreamReportController extends Controller
 {
@@ -37,7 +39,7 @@ class StreamReportController extends Controller
 
             'selectedStream' => null,
 
-            'school' => School::first(),
+            'school' => app(\App\Services\TenantContext::class)->school(),
         ]);
     }
 
@@ -83,19 +85,19 @@ class StreamReportController extends Controller
             'exam_id' => [
                 'required',
                 'integer',
-                'exists:exams,id',
+                Rule::exists('exams', 'id')->where('school_id', app(\App\Services\TenantContext::class)->schoolId()),
             ],
 
             'school_class_id' => [
                 'required',
                 'integer',
-                'exists:school_classes,id',
+                Rule::exists('school_classes', 'id')->where('school_id', app(\App\Services\TenantContext::class)->schoolId()),
             ],
 
             'stream_id' => [
                 'required',
                 'integer',
-                'exists:streams,id',
+                Rule::exists('streams', 'id')->where('school_id', app(\App\Services\TenantContext::class)->schoolId()),
             ],
         ]);
 
@@ -110,12 +112,13 @@ class StreamReportController extends Controller
         */
 
         $selectedExam = Exam::with([
-            'academicYear',
-            'term',
-            'schoolClass',
-        ])->findOrFail(
-            $validated['exam_id']
-        );
+    'type',
+    'academicYear',
+    'term',
+    'schoolClass',
+])->findOrFail(
+    $validated['exam_id']
+);
 
 
         /*
@@ -788,18 +791,22 @@ class StreamReportController extends Controller
                     $report,
 
                 'school' =>
-                    School::first(),
+                    app(\App\Services\TenantContext::class)->school(),
             ]
         );
     }
 
 
+    
     /*
     |--------------------------------------------------------------------------
     | ACCESS CONTROL
     |--------------------------------------------------------------------------
     */
 
+    /**
+     * Check whether the user is an administrator.
+     */
     private function isAdministrator($user): bool
     {
         return $user->hasAnyRole([
@@ -809,214 +816,231 @@ class StreamReportController extends Controller
     }
 
 
+    /**
+     * Get classes accessible to the user.
+     *
+     * Administrators can access all classes.
+     * Teachers can access classes from either:
+     * - Their subject allocations.
+     * - Their active class-teacher assignments.
+     */
     private function accessibleClasses($user)
     {
         if ($this->isAdministrator($user)) {
-
             return SchoolClass::query()
                 ->orderBy('name')
                 ->get();
         }
 
-
         $teacher = $user->teacher;
 
-
         if (!$teacher) {
-
             return collect();
         }
 
+        $schoolId = app(\App\Services\TenantContext::class)
+            ->schoolId();
+
+        $allocationClassIds = $teacher->allocations()
+            ->pluck('school_class_id');
+
+        $classTeacherClassIds = ClassTeacherAssignment::query()
+            ->where('school_id', $schoolId)
+            ->where('teacher_id', $teacher->id)
+            ->where('status', 'Active')
+            ->pluck('school_class_id');
+
+        $classIds = $allocationClassIds
+            ->merge($classTeacherClassIds)
+            ->unique()
+            ->values();
 
         return SchoolClass::query()
-            ->whereHas(
-                'teacherAllocations',
-                function ($query) use ($teacher) {
-
-                    $query->where(
-                        'teacher_id',
-                        $teacher->id
-                    );
-                }
-            )
+            ->whereIn('id', $classIds)
             ->orderBy('name')
             ->get();
     }
 
 
+    /**
+     * Get streams accessible to the user for a selected class.
+     */
     private function accessibleStreams(
         $user,
         SchoolClass $schoolClass
     ) {
-
         if ($this->isAdministrator($user)) {
-
             return Stream::query()
-                ->where(
-                    'school_class_id',
-                    $schoolClass->id
-                )
+                ->where('school_class_id', $schoolClass->id)
                 ->orderBy('name')
                 ->get();
         }
-
 
         $teacher = $user->teacher;
 
-
         if (!$teacher) {
-
             return collect();
         }
 
+        $schoolId = app(\App\Services\TenantContext::class)
+            ->schoolId();
 
         $allocations = $teacher->allocations()
-            ->where(
-                'school_class_id',
-                $schoolClass->id
-            );
+            ->where('school_class_id', $schoolClass->id);
 
+        $classTeacherAssignments = ClassTeacherAssignment::query()
+            ->where('school_id', $schoolId)
+            ->where('teacher_id', $teacher->id)
+            ->where('school_class_id', $schoolClass->id)
+            ->where('status', 'Active');
 
-        /*
-        |--------------------------------------------------------------------------
-        | CLASS-WIDE ALLOCATION
-        |--------------------------------------------------------------------------
-        */
+        // Class-wide subject allocation.
+        $hasClassWideAllocation = (clone $allocations)
+            ->whereNull('stream_id')
+            ->exists();
 
-        $hasClassWideAllocation =
-            (clone $allocations)
-                ->whereNull('stream_id')
-                ->exists();
+        // Class-wide class-teacher assignment.
+        $hasClassWideClassTeacherAssignment = (clone $classTeacherAssignments)
+            ->whereNull('stream_id')
+            ->exists();
 
-
-        if ($hasClassWideAllocation) {
-
+        if (
+            $hasClassWideAllocation ||
+            $hasClassWideClassTeacherAssignment
+        ) {
             return Stream::query()
-                ->where(
-                    'school_class_id',
-                    $schoolClass->id
-                )
+                ->where('school_class_id', $schoolClass->id)
                 ->orderBy('name')
                 ->get();
         }
 
+        // Streams from subject allocations.
+        $allocationStreamIds = (clone $allocations)
+            ->whereNotNull('stream_id')
+            ->pluck('stream_id');
 
-        /*
-        |--------------------------------------------------------------------------
-        | STREAM-SPECIFIC ALLOCATION
-        |--------------------------------------------------------------------------
-        */
+        // Streams from class-teacher assignments.
+        $classTeacherStreamIds = (clone $classTeacherAssignments)
+            ->whereNotNull('stream_id')
+            ->pluck('stream_id');
 
-        $streamIds =
-            (clone $allocations)
-                ->whereNotNull('stream_id')
-                ->pluck('stream_id');
-
+        $streamIds = $allocationStreamIds
+            ->merge($classTeacherStreamIds)
+            ->unique()
+            ->values();
 
         return Stream::query()
-            ->where(
-                'school_class_id',
-                $schoolClass->id
-            )
-            ->whereIn(
-                'id',
-                $streamIds
-            )
+            ->where('school_class_id', $schoolClass->id)
+            ->whereIn('id', $streamIds)
             ->orderBy('name')
             ->get();
     }
 
 
+    /**
+     * Check whether the user can access a class.
+     */
     private function canAccessClass(
         $user,
         SchoolClass $schoolClass
     ): bool {
-
         if ($this->isAdministrator($user)) {
-
             return true;
         }
 
-
         $teacher = $user->teacher;
 
-
         if (!$teacher) {
-
             return false;
         }
 
+        // Subject-teacher access.
+        $hasSubjectAllocation = $teacher->allocations()
+            ->where('school_class_id', $schoolClass->id)
+            ->exists();
 
-        return $teacher->allocations()
-            ->where(
-                'school_class_id',
-                $schoolClass->id
-            )
+        if ($hasSubjectAllocation) {
+            return true;
+        }
+
+        // Class-teacher access.
+        $schoolId = app(\App\Services\TenantContext::class)
+            ->schoolId();
+
+        return ClassTeacherAssignment::query()
+            ->where('school_id', $schoolId)
+            ->where('teacher_id', $teacher->id)
+            ->where('school_class_id', $schoolClass->id)
+            ->where('status', 'Active')
             ->exists();
     }
 
 
+    /**
+     * Check whether the user can access a particular stream
+     * for the selected examination's academic year and term.
+     */
     private function canAccessStream(
         $user,
         Stream $stream,
         Exam $exam
     ): bool {
-
         if ($this->isAdministrator($user)) {
-
             return true;
         }
 
-
         $teacher = $user->teacher;
 
-
         if (!$teacher) {
-
             return false;
         }
 
+        // Subject-teacher authorization.
+        $hasSubjectAllocation = $teacher->allocations()
+            ->where('school_class_id', $stream->school_class_id)
+            ->where('academic_year_id', $exam->academic_year_id)
+            ->where('term_id', $exam->term_id)
+            ->where(function ($query) use ($stream) {
+                $query->where('stream_id', $stream->id)
+                    ->orWhereNull('stream_id');
+            })
+            ->exists();
 
-        return $teacher->allocations()
+        if ($hasSubjectAllocation) {
+            return true;
+        }
 
-            ->where(
-                'school_class_id',
-                $stream->school_class_id
-            )
+        // Class-teacher authorization.
+        $schoolId = app(\App\Services\TenantContext::class)
+            ->schoolId();
 
-            ->where(
-                'academic_year_id',
-                $exam->academic_year_id
-            )
-
-            ->where(
-                'term_id',
-                $exam->term_id
-            )
-
-            ->where(
-                function ($query) use ($stream) {
-
-                    $query
-                        ->where(
-                            'stream_id',
-                            $stream->id
-                        )
-                        ->orWhereNull(
-                            'stream_id'
-                        );
-                }
-            )
-
+        return ClassTeacherAssignment::query()
+            ->where('school_id', $schoolId)
+            ->where('teacher_id', $teacher->id)
+            ->where('school_class_id', $stream->school_class_id)
+            ->where('academic_year_id', $exam->academic_year_id)
+            ->where('term_id', $exam->term_id)
+            ->where('status', 'Active')
+            ->where(function ($query) use ($stream) {
+                $query->where('stream_id', $stream->id)
+                    ->orWhereNull('stream_id');
+            })
             ->exists();
     }
 
 
+    /**
+     * Get examinations accessible to the user.
+     *
+     * Administrators see all examinations.
+     * Teachers see examinations matching their subject
+     * allocations or active class-teacher assignments.
+     */
     private function accessibleExams($user)
     {
         if ($this->isAdministrator($user)) {
-
             return Exam::with([
+                'type',
                 'academicYear',
                 'term',
                 'schoolClass',
@@ -1025,30 +1049,89 @@ class StreamReportController extends Controller
                 ->get();
         }
 
+        $teacher = $user->teacher;
 
-        $classIds =
-            $this->accessibleClasses($user)
-                ->pluck('id');
-
-
-        if ($classIds->isEmpty()) {
-
+        if (!$teacher) {
             return collect();
         }
 
+        $schoolId = app(\App\Services\TenantContext::class)
+            ->schoolId();
 
         return Exam::with([
+            'type',
             'academicYear',
             'term',
             'schoolClass',
         ])
-            ->whereIn(
-                'school_class_id',
-                $classIds
-            )
+            ->where(function ($query) use ($teacher, $schoolId) {
+
+                // Examinations matching subject allocations.
+                $query->whereExists(function ($subquery) use (
+                    $teacher,
+                    $schoolId
+                ) {
+                    $subquery->select(DB::raw(1))
+                        ->from('teacher_allocations')
+                        ->whereColumn(
+                            'teacher_allocations.school_class_id',
+                            'exams.school_class_id'
+                        )
+                        ->whereColumn(
+                            'teacher_allocations.academic_year_id',
+                            'exams.academic_year_id'
+                        )
+                        ->whereColumn(
+                            'teacher_allocations.term_id',
+                            'exams.term_id'
+                        )
+                        ->where(
+                            'teacher_allocations.school_id',
+                            $schoolId
+                        )
+                        ->where(
+                            'teacher_allocations.teacher_id',
+                            $teacher->id
+                        );
+                })
+
+                // Examinations matching active class-teacher assignments.
+                ->orWhereExists(function ($subquery) use (
+                    $teacher,
+                    $schoolId
+                ) {
+                    $subquery->select(DB::raw(1))
+                        ->from('class_teacher_assignments')
+                        ->whereColumn(
+                            'class_teacher_assignments.school_class_id',
+                            'exams.school_class_id'
+                        )
+                        ->whereColumn(
+                            'class_teacher_assignments.academic_year_id',
+                            'exams.academic_year_id'
+                        )
+                        ->whereColumn(
+                            'class_teacher_assignments.term_id',
+                            'exams.term_id'
+                        )
+                        ->where(
+                            'class_teacher_assignments.school_id',
+                            $schoolId
+                        )
+                        ->where(
+                            'class_teacher_assignments.teacher_id',
+                            $teacher->id
+                        )
+                        ->where(
+                            'class_teacher_assignments.status',
+                            'Active'
+                        );
+                });
+            })
             ->orderByDesc('start_date')
             ->get();
     }
+
 
 
     /**
