@@ -5,13 +5,14 @@ namespace App\Http\Controllers;
 use App\Models\Exam;
 use App\Models\ExamMark;
 use App\Models\Grade;
-use App\Models\School;
 use App\Models\SchoolClass;
 use App\Models\Stream;
 use App\Models\Student;
 use App\Models\Subject;
 use Illuminate\Http\Request;
+use Illuminate\Validation\Rule;
 use Illuminate\Support\Facades\Auth;
+use App\Models\ClassTeacherAssignment;
 
 class StudentReportCardController extends Controller
 {
@@ -41,7 +42,7 @@ class StudentReportCardController extends Controller
 
             'report' => null,
 
-            'school' => School::first(),
+            'school' => app(\App\Services\TenantContext::class)->school(),
         ]);
     }
 
@@ -249,19 +250,19 @@ class StudentReportCardController extends Controller
             'exam_id' => [
                 'required',
                 'integer',
-                'exists:exams,id',
+                Rule::exists('exams', 'id')->where('school_id', app(\App\Services\TenantContext::class)->schoolId()),
             ],
 
             'school_class_id' => [
                 'required',
                 'integer',
-                'exists:school_classes,id',
+                Rule::exists('school_classes', 'id')->where('school_id', app(\App\Services\TenantContext::class)->schoolId()),
             ],
 
             'student_id' => [
                 'required',
                 'integer',
-                'exists:students,id',
+                Rule::exists('students', 'id')->where('school_id', app(\App\Services\TenantContext::class)->schoolId()),
             ],
         ]);
 
@@ -1079,7 +1080,7 @@ class StudentReportCardController extends Controller
                     $report,
 
                 'school' =>
-                    School::first(),
+                    app(\App\Services\TenantContext::class)->school(),
             ]
         );
     }
@@ -1195,56 +1196,49 @@ class StudentReportCardController extends Controller
     |--------------------------------------------------------------------------
     */
 
-    private function accessibleClasses($user)
-    {
-        /*
-        |--------------------------------------------------------------------------
-        | ADMINISTRATORS
-        |--------------------------------------------------------------------------
-        */
+    
+private function accessibleClasses($user)
+{
+    // Administrators can access all classes.
+    if ($this->isAdministrator($user)) {
+        return SchoolClass::query()
+            ->orderBy('name')
+            ->get();
+    }
 
-        if ($this->isAdministrator($user)) {
+    $teacher = $user->teacher;
 
-            return SchoolClass::query()
-                ->orderBy('name')
-                ->get();
-        }
-
-
-        /*
-        |--------------------------------------------------------------------------
-        | TEACHER
-        |--------------------------------------------------------------------------
-        */
-
-        if ($user->teacher) {
-
-            return SchoolClass::query()
-                ->whereHas(
-                    'streams',
-                    function ($query) use ($user) {
-
-                        $query->whereHas(
-                            'teacherAllocations',
-                            function (
-                                $allocationQuery
-                            ) use ($user) {
-
-                                $allocationQuery->where(
-                                    'teacher_id',
-                                    $user->teacher->id
-                                );
-                            }
-                        );
-                    }
-                )
-                ->orderBy('name')
-                ->get();
-        }
-
-
+    if (!$teacher) {
         return collect();
     }
+
+    $schoolId = app(\App\Services\TenantContext::class)
+        ->schoolId();
+
+    // Classes from subject allocations.
+    $allocationClassIds = $teacher->allocations()
+        ->where('school_id', $schoolId)
+        ->pluck('school_class_id');
+
+    // Classes from active class-teacher assignments.
+    $classTeacherClassIds = ClassTeacherAssignment::query()
+        ->where('school_id', $schoolId)
+        ->where('teacher_id', $teacher->id)
+        ->where('status', 'Active')
+        ->pluck('school_class_id');
+
+    // Combine both sources of authorization.
+    $classIds = $allocationClassIds
+        ->merge($classTeacherClassIds)
+        ->unique()
+        ->values();
+
+    return SchoolClass::query()
+        ->whereIn('id', $classIds)
+        ->orderBy('name')
+        ->get();
+}
+
 
 
     /*
@@ -1253,67 +1247,82 @@ class StudentReportCardController extends Controller
     |--------------------------------------------------------------------------
     */
 
-    private function accessibleStreams(
-        SchoolClass $schoolClass
-    ) {
+   
+private function accessibleStreams(
+    SchoolClass $schoolClass
+) {
+    $user = Auth::user();
 
-        $user = Auth::user();
-
-
-        /*
-        |--------------------------------------------------------------------------
-        | ADMINISTRATORS
-        |--------------------------------------------------------------------------
-        */
-
-        if ($this->isAdministrator($user)) {
-
-            return Stream::query()
-                ->where(
-                    'school_class_id',
-                    $schoolClass->id
-                )
-                ->orderBy('name')
-                ->get();
-        }
-
-
-        /*
-        |--------------------------------------------------------------------------
-        | NO TEACHER
-        |--------------------------------------------------------------------------
-        */
-
-        if (!$user->teacher) {
-
-            return collect();
-        }
-
-
-        /*
-        |--------------------------------------------------------------------------
-        | TEACHER STREAMS
-        |--------------------------------------------------------------------------
-        */
-
+    // Administrators can access all streams in the class.
+    if ($this->isAdministrator($user)) {
         return Stream::query()
-            ->where(
-                'school_class_id',
-                $schoolClass->id
-            )
-            ->whereHas(
-                'teacherAllocations',
-                function ($query) use ($user) {
-
-                    $query->where(
-                        'teacher_id',
-                        $user->teacher->id
-                    );
-                }
-            )
+            ->where('school_class_id', $schoolClass->id)
             ->orderBy('name')
             ->get();
     }
+
+    $teacher = $user->teacher;
+
+    if (!$teacher) {
+        return collect();
+    }
+
+    $schoolId = app(\App\Services\TenantContext::class)
+        ->schoolId();
+
+    // Subject allocations for this class.
+    $allocations = $teacher->allocations()
+        ->where('school_id', $schoolId)
+        ->where('school_class_id', $schoolClass->id);
+
+    // Active class-teacher assignments for this class.
+    $classTeacherAssignments = ClassTeacherAssignment::query()
+        ->where('school_id', $schoolId)
+        ->where('teacher_id', $teacher->id)
+        ->where('school_class_id', $schoolClass->id)
+        ->where('status', 'Active');
+
+    // A class-wide subject allocation grants access to all streams.
+    $hasClassWideAllocation = (clone $allocations)
+        ->whereNull('stream_id')
+        ->exists();
+
+    // A class-wide class-teacher assignment grants access to all streams.
+    $hasClassWideClassTeacherAssignment = (clone $classTeacherAssignments)
+        ->whereNull('stream_id')
+        ->exists();
+
+    if (
+        $hasClassWideAllocation ||
+        $hasClassWideClassTeacherAssignment
+    ) {
+        return Stream::query()
+            ->where('school_class_id', $schoolClass->id)
+            ->orderBy('name')
+            ->get();
+    }
+
+    // Streams from subject allocations.
+    $allocationStreamIds = (clone $allocations)
+        ->whereNotNull('stream_id')
+        ->pluck('stream_id');
+
+    // Streams from class-teacher assignments.
+    $classTeacherStreamIds = (clone $classTeacherAssignments)
+        ->whereNotNull('stream_id')
+        ->pluck('stream_id');
+
+    $streamIds = $allocationStreamIds
+        ->merge($classTeacherStreamIds)
+        ->unique()
+        ->values();
+
+    return Stream::query()
+        ->where('school_class_id', $schoolClass->id)
+        ->whereIn('id', $streamIds)
+        ->orderBy('name')
+        ->get();
+}
 
 
     /*
